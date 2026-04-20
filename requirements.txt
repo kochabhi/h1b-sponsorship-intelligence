@@ -1,0 +1,7 @@
+duckdb
+pandas
+pypdf
+pyarrow
+scikit-learn
+sentence-transformers
+streamlit

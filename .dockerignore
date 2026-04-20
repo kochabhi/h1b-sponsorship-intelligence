@@ -1,0 +1,10 @@
+.git
+.venv
+.vscode
+__pycache__
+data_stage
+hf_deployment
+notebooks/.ipynb_checkpoints
+*.pyc
+*.pyo
+*.pyd
