@@ -6,3 +6,11 @@ notebooks/.ipynb_checkpoints/
 *.pyc
 *.pyo
 *.pyd
+
+# Large pipeline outputs - keep schema, ignore heavy parquets
+artifacts/*.parquet
+artifacts/marts/
+artifacts/file_inventory.csv
+artifacts/schema_*.csv
+artifacts/canonical_mapping_draft.csv
+!artifacts/.gitkeep
