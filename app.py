@@ -43,6 +43,12 @@ try:
 except Exception:
     SentenceTransformer = None
 
+try:
+    import matplotlib  # noqa: F401 - required for pandas Styler.background_gradient
+    HAS_MATPLOTLIB = True
+except Exception:
+    HAS_MATPLOTLIB = False
+
 
 PROJECT_DIR = Path(__file__).resolve().parent
 ARTIFACTS_DIR = PROJECT_DIR / "artifacts"
@@ -187,18 +193,25 @@ def get_final_columns() -> set[str]:
         con.close()
 
 
-@st.cache_data(show_spinner=False)
-def get_embedding_lookup() -> pd.DataFrame:
+@st.cache_resource(show_spinner=False)
+def get_embedding_lookup() -> dict[str, np.ndarray]:
+    """Role-text -> 384-dim embedding.  Cached as a resource (shared across
+    sessions/reruns) to avoid re-materializing ~1.5 GB of float32 every time
+    the resume form re-runs.  Returns a dict for O(1) keyed lookup and to
+    skip the expensive np.vstack of the whole 1M-row matrix on every query."""
     if not EMBEDDING_LOOKUP_PATH.exists():
-        return pd.DataFrame(columns=["role_text", "role_embedding"])
+        return {}
     df = pd.read_parquet(EMBEDDING_LOOKUP_PATH, columns=["role_text", "role_embedding"])
-    # Ensure each embedding is a numpy array regardless of whether the parquet
-    # column was a list<float> or a fixed_size_list<float32, 384>.
-    if not df.empty:
-        df["role_embedding"] = df["role_embedding"].apply(
-            lambda x: np.asarray(x, dtype=np.float32)
-        )
-    return df
+    if df.empty:
+        return {}
+    # Materialize once, into a dict of float32 arrays.
+    out: dict[str, np.ndarray] = {}
+    texts = df["role_text"].to_numpy()
+    embeds = df["role_embedding"].to_numpy()
+    for t, e in zip(texts, embeds):
+        if t and t not in out:
+            out[t] = np.asarray(e, dtype=np.float32)
+    return out
 
 
 @st.cache_data(show_spinner=False)
@@ -262,6 +275,15 @@ def get_filter_domains() -> dict:
             ).df()["m"].iloc[0]
             or 100
         )
+        # Year range (from last_filing_year on the final parquet, or fall back to clean parquet).
+        yr_row = con.execute(
+            "SELECT MIN(first_filing_year) AS lo, MAX(last_filing_year) AS hi "
+            "FROM read_parquet(?) "
+            "WHERE first_filing_year IS NOT NULL AND last_filing_year IS NOT NULL",
+            [str(FINAL_PARQUET_PATH)],
+        ).df()
+        lo = int(yr_row["lo"].iloc[0]) if not yr_row["lo"].isna().all() else 2016
+        hi = int(yr_row["hi"].iloc[0]) if not yr_row["hi"].isna().all() else 2025
     finally:
         con.close()
     return {
@@ -269,6 +291,8 @@ def get_filter_domains() -> dict:
         "clusters": [int(c) for c in clusters],
         "role_families": list(ROLE_FAMILY_LABELS.values()),
         "filings_max": filings_max,
+        "year_min": lo,
+        "year_max": hi,
     }
 
 
@@ -326,19 +350,25 @@ def get_overview_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 
 
 @st.cache_data(show_spinner=False)
-def get_market_intel_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def get_market_intel_tables(
+    year_range: tuple[int, int] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     if not CLEAN_PARQUET_PATH.exists():
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    year_clause = ""
+    if year_range:
+        y_lo, y_hi = int(year_range[0]), int(year_range[1])
+        year_clause = f" AND filing_year BETWEEN {y_lo} AND {y_hi} "
     con = duckdb.connect()
     try:
         states = con.execute(
-            """
+            f"""
             SELECT worksite_state,
                    COUNT(*)                           AS filings,
                    COUNT(DISTINCT employer_name_clean) AS employers,
                    ROUND(AVG(wage_annualized), 0)     AS avg_wage
             FROM read_parquet(?)
-            WHERE worksite_state IS NOT NULL
+            WHERE worksite_state IS NOT NULL {year_clause}
             GROUP BY worksite_state
             ORDER BY filings DESC
             LIMIT 25
@@ -346,19 +376,19 @@ def get_market_intel_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame,
             [str(CLEAN_PARQUET_PATH)],
         ).df()
         years = con.execute(
-            """
+            f"""
             SELECT filing_year                            AS received_year,
                    COUNT(*)                               AS filings,
                    ROUND(AVG(wage_annualized), 0)         AS avg_wage
             FROM read_parquet(?)
-            WHERE filing_year IS NOT NULL
+            WHERE filing_year IS NOT NULL {year_clause}
             GROUP BY filing_year
             ORDER BY received_year
             """,
             [str(CLEAN_PARQUET_PATH)],
         ).df()
         premium_roles = con.execute(
-            """
+            f"""
             SELECT soc_code,
                    COALESCE(soc_title, 'Unmapped SOC')  AS soc_title,
                    COUNT(*)                              AS filings,
@@ -368,7 +398,7 @@ def get_market_intel_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame,
             FROM read_parquet(?)
             WHERE soc_code IS NOT NULL
               AND wage_annualized IS NOT NULL
-              AND prevailing_wage_annualized IS NOT NULL
+              AND prevailing_wage_annualized IS NOT NULL {year_clause}
             GROUP BY soc_code, COALESCE(soc_title, 'Unmapped SOC')
             HAVING COUNT(*) >= 25
             ORDER BY avg_wage_premium DESC
@@ -377,10 +407,10 @@ def get_market_intel_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame,
             [str(CLEAN_PARQUET_PATH)],
         ).df()
         statuses = con.execute(
-            """
+            f"""
             SELECT case_status, COUNT(*) AS filings
             FROM read_parquet(?)
-            WHERE case_status IS NOT NULL
+            WHERE case_status IS NOT NULL {year_clause}
             GROUP BY case_status
             ORDER BY filings DESC
             LIMIT 15
@@ -415,6 +445,91 @@ def get_soc_title_map() -> dict[str, str]:
     finally:
         con.close()
     return dict(zip(df["soc_code"], df["soc_title"]))
+
+
+# ----------------------------------------------------------------------------
+# Styler helper (graceful fallback if matplotlib is absent)
+# ----------------------------------------------------------------------------
+def safe_styler(
+    df: pd.DataFrame,
+    gradient_cols: list[tuple[str, str]] | None = None,
+    fmt: dict | None = None,
+):
+    """Return a pandas Styler with background_gradient applied, OR the raw df
+    if matplotlib is not installed (background_gradient hard-requires it).
+    gradient_cols is a list of (column, cmap) tuples, e.g. [('match_percent', 'YlGn')]."""
+    if df is None or df.empty:
+        return df
+    if not HAS_MATPLOTLIB:
+        # Return a plain df; Streamlit will still render numeric formats via column_config
+        # but format dict via pandas styler is not available without matplotlib.
+        return df
+    styler = df.style
+    for col, cmap in (gradient_cols or []):
+        if col in df.columns:
+            if col == "match_percent" or col == "best_match":
+                styler = styler.background_gradient(subset=[col], cmap=cmap, vmin=0, vmax=100)
+            else:
+                styler = styler.background_gradient(subset=[col], cmap=cmap)
+    if fmt:
+        styler = styler.format({k: v for k, v in fmt.items() if k in df.columns})
+    return styler
+
+
+# ----------------------------------------------------------------------------
+# Cluster detail loader
+# ----------------------------------------------------------------------------
+@st.cache_data(show_spinner=False)
+def get_cluster_detail(cluster_id: int) -> dict[str, pd.DataFrame]:
+    """For a given employer cluster, return top employers / SOC codes / states."""
+    con = duckdb.connect()
+    try:
+        employers = con.execute(
+            """
+            SELECT employer_name_clean AS employer,
+                   SUM(filings)                      AS total_filings,
+                   COUNT(DISTINCT soc_code)          AS distinct_socs,
+                   ROUND(AVG(avg_wage_annualized),0) AS avg_wage,
+                   ROUND(AVG(avg_wage_annualized - avg_prevailing_wage_annualized),0) AS avg_wage_premium
+            FROM read_parquet(?)
+            WHERE employer_cluster = ?
+            GROUP BY employer_name_clean
+            ORDER BY total_filings DESC
+            LIMIT 25
+            """,
+            [str(FINAL_PARQUET_PATH), int(cluster_id)],
+        ).df()
+        socs = con.execute(
+            """
+            SELECT soc_code,
+                   COALESCE(soc_title, 'Unmapped SOC')  AS soc_title,
+                   SUM(filings)                         AS total_filings,
+                   COUNT(DISTINCT employer_name_clean)  AS employers,
+                   ROUND(AVG(avg_wage_annualized),0)    AS avg_wage
+            FROM read_parquet(?)
+            WHERE employer_cluster = ? AND soc_code IS NOT NULL
+            GROUP BY soc_code, COALESCE(soc_title, 'Unmapped SOC')
+            ORDER BY total_filings DESC
+            LIMIT 20
+            """,
+            [str(FINAL_PARQUET_PATH), int(cluster_id)],
+        ).df()
+        states = con.execute(
+            """
+            SELECT dominant_state AS state,
+                   SUM(filings)                        AS total_filings,
+                   COUNT(DISTINCT employer_name_clean) AS employers
+            FROM read_parquet(?)
+            WHERE employer_cluster = ? AND dominant_state IS NOT NULL
+            GROUP BY dominant_state
+            ORDER BY total_filings DESC
+            LIMIT 15
+            """,
+            [str(FINAL_PARQUET_PATH), int(cluster_id)],
+        ).df()
+        return {"employers": employers, "socs": socs, "states": states}
+    finally:
+        con.close()
 
 
 # ----------------------------------------------------------------------------
@@ -510,11 +625,13 @@ def load_candidate_pool(
     min_filings: int,
     min_avg_wage: int,
     limit: int,
+    year_range: tuple[int, int] | None = None,
 ) -> pd.DataFrame:
     final_cols = get_final_columns()
     has_role_text = "role_text" in final_cols
     has_state = "dominant_state" in final_cols
     has_premium = "avg_wage_premium" in final_cols
+    has_years = "first_filing_year" in final_cols and "last_filing_year" in final_cols
 
     conditions = [f"filings >= {min_filings}"]
     if cluster_filter:
@@ -526,6 +643,10 @@ def load_candidate_pool(
         conditions.append(f"dominant_state IN ({quoted})")
     if min_avg_wage > 0:
         conditions.append(f"avg_wage_annualized >= {min_avg_wage}")
+    # A role is "active" in [year_min, year_max] if its first..last span overlaps it.
+    if year_range and has_years:
+        y_lo, y_hi = int(year_range[0]), int(year_range[1])
+        conditions.append(f"first_filing_year <= {y_hi} AND last_filing_year >= {y_lo}")
     where_clause = " AND ".join(conditions) if conditions else "1=1"
 
     per_soc_limit = max(6, math.ceil(limit / 250))
@@ -660,16 +781,22 @@ def compute_similarity_scores(
     if model is not None and cosine_similarity is not None:
         try:
             resume_embedding = model.encode([resume_text], show_progress_bar=False)
-            lookup_df = get_embedding_lookup()
-            if not lookup_df.empty:
-                unique_lookup = lookup_df.drop_duplicates(subset=["role_text"]).copy()
-                # Stack to a single 2D array for efficient cosine similarity.
-                matrix = np.vstack(unique_lookup["role_embedding"].to_list())
-                unique_lookup["semantic_score"] = cosine_similarity(
-                    resume_embedding, matrix
-                ).flatten()
-                score_map = unique_lookup.set_index("role_text")["semantic_score"]
-                similarity = candidates["role_text"].map(score_map).fillna(0.0).to_numpy()
+            lookup = get_embedding_lookup()
+            if lookup:
+                # PERF: only stack embeddings for role_texts actually in the
+                # candidate pool (typically 5-25k rows) instead of the full
+                # ~1M-row lookup.  Prevents OOM/crash on low-RAM machines.
+                unique_texts = list({t for t in role_texts if t})
+                hit_texts = [t for t in unique_texts if t in lookup]
+                if hit_texts:
+                    matrix = np.vstack([lookup[t] for t in hit_texts])
+                    sims = cosine_similarity(resume_embedding, matrix).flatten()
+                    score_map = dict(zip(hit_texts, sims.astype(float)))
+                else:
+                    score_map = {}
+                similarity = (
+                    candidates["role_text"].map(score_map).fillna(0.0).to_numpy()
+                )
                 backend = "stored-embeddings"
             else:
                 role_embeddings = model.encode(role_texts, show_progress_bar=False)
@@ -832,6 +959,15 @@ with st.sidebar:
         "Minimum avg annual wage ($)",
         min_value=0, max_value=400_000, value=0, step=5_000,
     )
+    year_lo = int(domains.get("year_min", 2016))
+    year_hi = int(domains.get("year_max", 2025))
+    if year_lo >= year_hi:
+        year_hi = year_lo + 1
+    selected_years = st.slider(
+        "Filing year range",
+        min_value=year_lo, max_value=year_hi,
+        value=(year_lo, year_hi), step=1,
+    )
     top_matches = st.slider("Match rows to show", 10, 500, 100, 10)
     candidate_limit = st.slider(
         "Candidate pool size (larger = slower, broader)",
@@ -895,6 +1031,7 @@ with resume_tab:
                     min_filings=min_filings,
                     min_avg_wage=min_avg_wage,
                     limit=candidate_limit,
+                    year_range=selected_years,
                 )
                 results, backend = compute_similarity_scores(
                     resume_text, candidates, role_family_filter=selected_role_families
@@ -932,16 +1069,16 @@ with resume_tab:
                     }
                 )
                 st.dataframe(
-                    renamed.style.background_gradient(
-                        subset=["match_percent"], cmap="YlGn", vmin=0, vmax=100
-                    ).background_gradient(
-                        subset=["wage_premium"], cmap="RdYlGn"
-                    ).format({
-                        "match_percent": "{:.1f}",
-                        "avg_wage": "${:,.0f}",
-                        "wage_premium": "${:,.0f}",
-                        "filings": "{:,}",
-                    }),
+                    safe_styler(
+                        renamed,
+                        gradient_cols=[("match_percent", "YlGn"), ("wage_premium", "RdYlGn")],
+                        fmt={
+                            "match_percent": "{:.1f}",
+                            "avg_wage": "${:,.0f}",
+                            "wage_premium": "${:,.0f}",
+                            "filings": "{:,}",
+                        },
+                    ),
                     use_container_width=True, hide_index=True, height=620,
                 )
 
@@ -959,9 +1096,11 @@ with resume_tab:
                 )
                 st.subheader("Employer Shortlist")
                 st.dataframe(
-                    top_employers.style.background_gradient(
-                        subset=["best_match"], cmap="YlGn", vmin=0, vmax=100
-                    ).format({"best_match": "{:.1f}", "avg_wage": "${:,.0f}"}),
+                    safe_styler(
+                        top_employers,
+                        gradient_cols=[("best_match", "YlGn")],
+                        fmt={"best_match": "{:.1f}", "avg_wage": "${:,.0f}"},
+                    ),
                     use_container_width=True, hide_index=True, height=440,
                 )
         else:
@@ -982,8 +1121,11 @@ with resume_tab:
 # --------------------- Market tab ---------------------
 with market_tab:
     st.subheader("Market Intelligence")
+    st.caption(f"Year filter applied: **{selected_years[0]} \u2013 {selected_years[1]}**")
     top_employers_df, top_roles_df, cluster_summary = get_overview_tables()
-    states_df, years_df, premium_roles_df, statuses_df = get_market_intel_tables()
+    states_df, years_df, premium_roles_df, statuses_df = get_market_intel_tables(
+        year_range=selected_years
+    )
 
     col_a, col_b = st.columns([1.15, 1.0], gap="large")
     with col_a:
@@ -1022,13 +1164,15 @@ with market_tab:
         st.markdown("**Highest wage-premium role families**")
         if not premium_roles_df.empty:
             st.dataframe(
-                premium_roles_df.style.background_gradient(
-                    subset=["avg_wage_premium"], cmap="RdYlGn"
-                ).format({
-                    "avg_wage": "${:,.0f}",
-                    "avg_prevailing_wage": "${:,.0f}",
-                    "avg_wage_premium": "${:,.0f}",
-                }),
+                safe_styler(
+                    premium_roles_df,
+                    gradient_cols=[("avg_wage_premium", "RdYlGn")],
+                    fmt={
+                        "avg_wage": "${:,.0f}",
+                        "avg_prevailing_wage": "${:,.0f}",
+                        "avg_wage_premium": "${:,.0f}",
+                    },
+                ),
                 use_container_width=True, hide_index=True, height=420,
             )
         else:
@@ -1080,4 +1224,61 @@ with cluster_tab:
             that matches your strategy: broad sponsor coverage, stronger pay, or a more selective shortlist.
             """
         )
+
+    # --- Per-cluster drill-down: top employers / SOCs / states ------------
+    st.divider()
+    detail = get_cluster_detail(int(chosen["cluster"]))
+    st.markdown(f"### Inside cluster `{int(chosen['cluster'])}`")
+    d1, d2 = st.columns([1.2, 1.0], gap="large")
+    with d1:
+        st.markdown("**Top employers in this cluster**")
+        if not detail["employers"].empty:
+            st.dataframe(
+                safe_styler(
+                    detail["employers"],
+                    gradient_cols=[("total_filings", "YlGn"), ("avg_wage_premium", "RdYlGn")],
+                    fmt={
+                        "total_filings": "{:,}",
+                        "avg_wage": "${:,.0f}",
+                        "avg_wage_premium": "${:,.0f}",
+                    },
+                ),
+                use_container_width=True, hide_index=True, height=420,
+            )
+        else:
+            st.info("No employers found for this cluster.")
+    with d2:
+        st.markdown("**Top SOC codes in this cluster**")
+        if not detail["socs"].empty:
+            plot_bar(
+                detail["socs"].head(10), x="soc_code", y="total_filings",
+                title="Top SOC codes (by filings)", color=PALETTE[3],
+            )
+            st.dataframe(
+                safe_styler(
+                    detail["socs"],
+                    gradient_cols=[("total_filings", "YlGn")],
+                    fmt={"total_filings": "{:,}", "avg_wage": "${:,.0f}"},
+                ),
+                use_container_width=True, hide_index=True, height=260,
+            )
+        else:
+            st.info("No SOC codes found for this cluster.")
+    st.markdown("**Top worksite states in this cluster**")
+    if not detail["states"].empty:
+        plot_bar(
+            detail["states"], x="state", y="total_filings",
+            title="Filings by state", color=PALETTE[5],
+        )
+        st.dataframe(
+            safe_styler(
+                detail["states"],
+                gradient_cols=[("total_filings", "YlGn")],
+                fmt={"total_filings": "{:,}"},
+            ),
+            use_container_width=True, hide_index=True, height=260,
+        )
+    else:
+        st.info("No state data for this cluster.")
+
     st.caption(f"Parquet source: {FINAL_PARQUET_PATH}")
